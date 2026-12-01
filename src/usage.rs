@@ -263,27 +263,33 @@ struct OauthBlob {
     expires_at: i64,
 }
 
-/// Reads Claude Code's OAuth credentials from the macOS Keychain, with
-/// ~/.claude/.credentials.json as the fallback.
+/// Reads Claude Code's OAuth credentials from both the macOS Keychain and
+/// ~/.claude/.credentials.json, keeping whichever expires later so a fresh
+/// token in either store is picked up.
 fn load_credentials(deadline: Instant) -> Result<Credentials, Error> {
-    if let Some(blob) = keychain_read(deadline)
-        && let Some(c) = parse_blob(&blob)
-    {
-        return Ok(c);
+    let mut best: Option<Credentials> = None;
+    let mut consider = |c: Option<Credentials>| {
+        let Some(c) = c else { return };
+        if best.as_ref().is_none_or(|b| c.expires_at > b.expires_at) {
+            best = Some(c);
+        }
+    };
+    if let Some(blob) = keychain_read(deadline) {
+        consider(parse_blob(&blob));
     }
     if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
         let path = std::path::Path::new(&home)
             .join(".claude")
             .join(".credentials.json");
-        if let Ok(data) = std::fs::read(path)
-            && let Some(c) = parse_blob(&data)
-        {
-            return Ok(c);
+        if let Ok(data) = std::fs::read(path) {
+            consider(parse_blob(&data));
         }
     }
-    Err(Error::Other(format!(
-        "no Claude Code OAuth credentials found (Keychain item {KEYCHAIN_SERVICE:?} or ~/.claude/.credentials.json); log in with `claude` first"
-    )))
+    best.ok_or_else(|| {
+        Error::Other(format!(
+            "no Claude Code OAuth credentials found (Keychain item {KEYCHAIN_SERVICE:?} or ~/.claude/.credentials.json); log in with `claude` first"
+        ))
+    })
 }
 
 /// Runs the system `security` tool. The absolute path is used because an app
@@ -295,10 +301,15 @@ fn keychain_read(deadline: Instant) -> Option<Vec<u8>> {
     output_by(cmd, deadline)
 }
 
+/// Cap retained subprocess stdout at 2 MiB; excess bytes are still drained so
+/// a chatty child cannot block on a full pipe.
+const MAX_CMD_OUTPUT: usize = 2 << 20;
+
 /// Runs `cmd` and returns its stdout when it exits with success before
-/// `deadline`. It is stopped at the deadline. Stdout is read on a second thread
-/// while the process runs, as Go's `Output()` does: a process with more output
-/// than the pipe holds otherwise blocks on its write, and never exits.
+/// `deadline` (capped at [`MAX_CMD_OUTPUT`]). Stdout is read on a second thread
+/// while the process runs so a child with more output than the pipe holds never
+/// blocks on write. A short post-exit grace period prevents deadlocking if a
+/// backgrounded grandchild inherited stdout.
 fn output_by(mut cmd: Command, deadline: Instant) -> Option<Vec<u8>> {
     let mut child = cmd
         .stdin(Stdio::null())
@@ -307,22 +318,41 @@ fn output_by(mut cmd: Command, deadline: Instant) -> Option<Vec<u8>> {
         .spawn()
         .ok()?;
     let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        stdout.read_to_end(&mut out).map(|_| out)
+    let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let buf_reader = std::sync::Arc::clone(&buf);
+    let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(1);
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let mut out = buf_reader.lock().unwrap();
+                    let room = MAX_CMD_OUTPUT.saturating_sub(out.len());
+                    if room > 0 {
+                        out.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                }
+            }
+        }
+        let _ = done_tx.send(());
     });
 
-    let status = match child.wait_timeout(deadline.saturating_duration_since(Instant::now())) {
-        Ok(Some(status)) => status,
+    let success = match child.wait_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(Some(status)) => status.success(),
         _ => {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = reader.join(); // the pipe closes when the process dies
-            return None;
+            false
         }
     };
-    let out = reader.join().ok()?.ok()?;
-    status.success().then_some(out)
+    if !success {
+        let _ = done_rx.recv_timeout(Duration::from_millis(100));
+        return None;
+    }
+    let _ = done_rx.recv_timeout(Duration::from_millis(500));
+    let out = std::mem::take(&mut *buf.lock().unwrap());
+    Some(out)
 }
 
 fn parse_blob(data: &[u8]) -> Option<Credentials> {
@@ -492,6 +522,16 @@ mod tests {
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "echo partial; exit 44"]);
         assert!(output_by(cmd, Instant::now() + Duration::from_secs(5)).is_none());
+    }
+
+    #[test]
+    fn output_by_does_not_hang_on_grandchild_holding_stdout() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "printf 'hello'; (/bin/sleep 5 &)"]);
+        let start = Instant::now();
+        let out = output_by(cmd, start + Duration::from_secs(3)).expect("output");
+        assert_eq!(out, b"hello");
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

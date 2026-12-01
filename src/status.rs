@@ -80,23 +80,77 @@ impl Summary {
 }
 
 /// Gets and parses the status summary from `url` (use [`DEFAULT_URL`]).
+#[cfg(test)]
 pub fn fetch(url: &str, deadline: Instant) -> Result<Summary, String> {
-    let mut resp = http::agent()
-        .get(url)
-        .header("User-Agent", USER_AGENT)
-        .header("Accept", "application/json")
-        .config()
-        .timeout_global(Some(http::timeout(CLIENT_TIMEOUT, deadline)))
-        .build()
-        .call()
-        .map_err(|e| format!("status request: {e}"))?;
+    Cache::default().fetch(url, deadline)
+}
 
-    if resp.status().as_u16() != 200 {
-        return Err(format!("status page HTTP {}", resp.status().as_u16()));
+/// Remembers the server's `ETag` and `Last-Modified` validators for the status
+/// page so unchanged polls answer `304 Not Modified` with zero body download
+/// or JSON parsing.
+#[derive(Default, Clone)]
+pub struct Cache {
+    url: String,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    summary: Option<Summary>,
+}
+
+impl Cache {
+    /// Fetches `url` conditionally when a cached summary for the same URL is
+    /// available, updating the cache on `200 OK` and returning the cached
+    /// summary on `304 Not Modified`.
+    pub fn fetch(&mut self, url: &str, deadline: Instant) -> Result<Summary, String> {
+        let same_url = self.summary.is_some() && self.url == url;
+        let mut req = http::agent()
+            .get(url)
+            .header("User-Agent", USER_AGENT)
+            .header("Accept", "application/json");
+        if same_url {
+            if let Some(etag) = &self.etag {
+                req = req.header("If-None-Match", etag);
+            }
+            if let Some(lm) = &self.last_modified {
+                req = req.header("If-Modified-Since", lm);
+            }
+        }
+        let mut resp = req
+            .config()
+            .timeout_global(Some(http::timeout(CLIENT_TIMEOUT, deadline)))
+            .build()
+            .call()
+            .map_err(|e| format!("status request: {e}"))?;
+
+        let code = resp.status().as_u16();
+        if code == 304
+            && same_url
+            && let Some(cached) = &self.summary
+        {
+            return Ok(cached.clone());
+        }
+        if code != 200 {
+            return Err(format!("status page HTTP {code}"));
+        }
+        let etag = header_value(&resp, "ETag");
+        let last_modified = header_value(&resp, "Last-Modified");
+        let body = http::read_limited(resp.body_mut(), BODY_LIMIT)
+            .map_err(|e| format!("reading status page: {e}"))?;
+        let summary = parse(&body)?;
+        self.url = url.to_string();
+        self.etag = etag;
+        self.last_modified = last_modified;
+        self.summary = Some(summary.clone());
+        Ok(summary)
     }
-    let body = http::read_limited(resp.body_mut(), BODY_LIMIT)
-        .map_err(|e| format!("reading status page: {e}"))?;
-    parse(&body)
+}
+
+fn header_value(resp: &ureq::http::Response<ureq::Body>, name: &str) -> Option<String> {
+    resp.headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
 }
 
 // Every field is optional and may be null, as with Go's encoding/json.
@@ -201,10 +255,10 @@ fn parse(body: &[u8]) -> Result<Summary, String> {
 }
 
 fn is_resolved(status: &str) -> bool {
-    matches!(
-        status.trim().to_lowercase().as_str(),
-        "resolved" | "postmortem" | "completed"
-    )
+    let s = status.trim();
+    s.eq_ignore_ascii_case("resolved")
+        || s.eq_ignore_ascii_case("postmortem")
+        || s.eq_ignore_ascii_case("completed")
 }
 
 fn to_incident(inc: &IncidentJson, maintenance: bool) -> Incident {
@@ -392,5 +446,58 @@ mod tests {
             println!("affected: {} ({})", c.name, human(&c.status));
         }
         assert!(!s.description.is_empty(), "expected a status description");
+    }
+
+    #[test]
+    fn cache_reuses_summary_on_304() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for i in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut reader = BufReader::new(&stream);
+                let mut headers = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim_end().is_empty() {
+                        break;
+                    }
+                    headers.push(line);
+                }
+                if i == 0 {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{OUTAGE_SAMPLE}",
+                        OUTAGE_SAMPLE.len()
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                } else {
+                    assert!(
+                        headers
+                            .iter()
+                            .any(|h| h.to_ascii_lowercase().starts_with("if-none-match: \"v1\"")),
+                        "missing If-None-Match header: {headers:?}"
+                    );
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .unwrap();
+                }
+            }
+        });
+
+        let url = format!("http://{addr}/summary.json");
+        let mut cache = Cache::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let first = cache.fetch(&url, deadline).expect("first fetch");
+        let second = cache.fetch(&url, deadline).expect("304 fetch");
+        server.join().unwrap();
+        assert_eq!(first.indicator, "major");
+        assert_eq!(second.indicator, first.indicator);
+        assert_eq!(second.incidents.len(), first.incidents.len());
     }
 }
