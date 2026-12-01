@@ -33,12 +33,13 @@ mod usage;
 
 use std::collections::HashSet;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, TimeDelta, Utc};
-use crossbeam_channel::{Receiver, Sender, bounded, select, tick};
+use crossbeam_channel::{Receiver, Select, Sender, after, bounded, select, tick};
 
 use tray::MenuItem;
 
@@ -149,12 +150,14 @@ fn on_ready() {
     tray::add_separator();
     let status = tray::add_item("Service status: checking…", "Open status.claude.com");
 
+    let mut clicks = ClickRouter::default();
+
     // A fixed pool of incident rows, shown, hidden and relabelled on each poll.
     let mut status_items = Vec::with_capacity(MAX_STATUS_ITEMS);
     for idx in 0..MAX_STATUS_ITEMS {
         let mi = tray::add_item("", "");
         mi.hide();
-        on_click(&mi, move || open_url(&incident_url(idx)));
+        clicks.on(&mi, move || open_url(&incident_url(idx)));
         status_items.push(mi);
     }
     let affected = tray::add_item("", "");
@@ -181,15 +184,13 @@ fn on_ready() {
     let about = tray::add_item(&about_title(), &about_tooltip());
     let quit = tray::add_item("Quit", "Quit Claude Usage");
 
-    on_click(&open_page, || open_url(USAGE_PAGE_URL));
-    on_click(&status, || open_url(STATUS_PAGE_URL));
-    on_click(&refresh, trigger_refresh);
-    on_click(&login, toggle_launch_at_login);
-    on_click(&about, || open_url(&release_notes_url()));
-    thread::spawn(move || {
-        let _ = quit.clicked().recv();
-        tray::quit();
-    });
+    clicks.on(&open_page, || open_url(USAGE_PAGE_URL));
+    clicks.on(&status, || open_url(STATUS_PAGE_URL));
+    clicks.on(&refresh, trigger_refresh);
+    clicks.on_async(&login, toggle_launch_at_login);
+    clicks.on(&about, || open_url(&release_notes_url()));
+    clicks.on(&quit, tray::quit);
+    clicks.spawn();
 
     // Opening the menu means the user has seen the outage: stop the blinking.
     tray::on_menu_will_open(|| {
@@ -213,14 +214,61 @@ fn on_ready() {
     thread::spawn(offer_launch_at_login);
 }
 
-/// Runs `f` on its own thread for each click on `item`, one click at a time.
-fn on_click(item: &MenuItem, f: impl Fn() + Send + 'static) {
-    let clicks = item.clicked().clone();
-    thread::spawn(move || {
-        for () in clicks.iter() {
-            f();
-        }
-    });
+type ClickHandler = Box<dyn Fn() + Send>;
+
+/// Dispatches clicks for every menu row on a single OS thread instead of
+/// keeping one idle thread per row. Slow handlers (`on_async`) run on a
+/// short-lived worker thread with a re-entrancy guard.
+#[derive(Default)]
+struct ClickRouter {
+    handlers: Vec<(Receiver<()>, ClickHandler)>,
+}
+
+impl ClickRouter {
+    fn on(&mut self, item: &MenuItem, f: impl Fn() + Send + 'static) {
+        self.handlers.push((item.clicked().clone(), Box::new(f)));
+    }
+
+    fn on_async(&mut self, item: &MenuItem, f: fn()) {
+        let busy = std::sync::Arc::new(AtomicBool::new(false));
+        self.on(item, move || {
+            if busy
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
+            let busy = std::sync::Arc::clone(&busy);
+            thread::spawn(move || {
+                struct Reset(std::sync::Arc<AtomicBool>);
+                impl Drop for Reset {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _reset = Reset(busy);
+                f();
+            });
+        });
+    }
+
+    fn spawn(self) {
+        thread::spawn(move || {
+            let mut sel = Select::new();
+            for (rx, _) in &self.handlers {
+                sel.recv(rx);
+            }
+            loop {
+                let oper = sel.select();
+                let idx = oper.index();
+                if oper.recv(&self.handlers[idx].0).is_ok() {
+                    (self.handlers[idx].1)();
+                } else {
+                    break;
+                }
+            }
+        });
+    }
 }
 
 /// Names the app and the build in one line, so the version is visible without
@@ -359,6 +407,10 @@ fn warn_if_needs_approval() {
     }
 }
 
+/// Tolerance for timer jitter when checking whether a normal interval has
+/// elapsed, so a 120 s usage poll aligned to a 60 s ticker never slips a beat.
+const TICK_SLACK: Duration = Duration::from_secs(1);
+
 /// The state of the poll thread. Nothing else reads or writes it.
 #[derive(Default)]
 struct Poller {
@@ -367,11 +419,23 @@ struct Poller {
     alerted_weekly: bool,
     have_status: bool,
     last_incidents: HashSet<String>,
+    status_cache: status::Cache,
+    last_usage: Option<usage::Usage>,
+    token_expired: bool,
 
     // The pacing of the usage endpoint. next_usage is when the endpoint may be
     // called again. The backoff grows while it keeps saying no.
     next_usage: Option<Instant>,
     usage_backoff: Duration,
+}
+
+enum PollEvent {
+    Status(Result<status::Summary, String>),
+    Usage(Result<usage::Usage, usage::Error>),
+}
+
+fn is_due(next: Option<Instant>, now: Instant, slack: Duration) -> bool {
+    next.is_none_or(|t| now + slack >= t)
 }
 
 impl Poller {
@@ -393,21 +457,65 @@ impl Poller {
     }
 
     fn check(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(25);
-        let m = menu();
-
-        // The status page needs no credentials and has no rate limit, so check
-        // it first and on every poll: the dot must keep working while the usage
-        // endpoint is not available for any reason.
-        self.check_status(deadline);
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(25);
 
         // Respect the pacing that the endpoint forces on us, instead of calling
-        // it every poll and collecting 429s.
-        if self.next_usage.is_some_and(|n| Instant::now() < n) {
-            return;
+        // it every poll and collecting 429s. Never fire early during a 429
+        // backoff.
+        let usage_slack = if self.usage_backoff.is_zero() {
+            TICK_SLACK
+        } else {
+            Duration::ZERO
+        };
+        let due_usage = is_due(self.next_usage, started, usage_slack);
+        if !due_usage
+            && !self.token_expired
+            && let Some(last) = self.last_usage
+        {
+            // Keep the relative reset countdowns ("resets in 1h 23m") fresh on
+            // every 60 s poll even while spacing out usage requests.
+            let m = menu();
+            tray::batch(|| {
+                set_reset(&m.session_reset, &last.session);
+                set_reset(&m.weekly_reset, &last.weekly);
+            });
         }
 
-        let result = usage::fetch(deadline);
+        // Fetch status and usage concurrently so a slow status page cannot
+        // delay or starve the usage request, and apply each result as soon as
+        // it arrives.
+        let mut status_cache = std::mem::take(&mut self.status_cache);
+        let (tx, rx) = bounded(2);
+        thread::scope(|s| {
+            let tx_status = tx.clone();
+            let cache = &mut status_cache;
+            s.spawn(move || {
+                let res = cache.fetch(&CONFIG.status_url, deadline);
+                let _ = tx_status.send(PollEvent::Status(res));
+            });
+
+            if due_usage {
+                let tx_usage = tx.clone();
+                s.spawn(move || {
+                    let res = usage::fetch(deadline);
+                    let _ = tx_usage.send(PollEvent::Usage(res));
+                });
+            }
+            drop(tx);
+
+            for event in rx {
+                match event {
+                    PollEvent::Status(res) => self.apply_status(res),
+                    PollEvent::Usage(res) => self.apply_usage(res, started),
+                }
+            }
+        });
+        self.status_cache = status_cache;
+    }
+
+    fn apply_usage(&mut self, result: Result<usage::Usage, usage::Error>, started: Instant) {
+        let m = menu();
         let now = Instant::now();
         let wall = Local::now();
         let stamp = wall.format("%H:%M:%S").to_string();
@@ -418,51 +526,62 @@ impl Poller {
                 let wait = self.back_off_usage(retry_after);
                 self.next_usage = Some(now + wait);
                 let retry_at = wall + wait;
-                m.last_check.set_title(&format!(
-                    "Rate limited; retrying {}",
-                    retry_at.format("%H:%M:%S")
-                ));
-                m.last_check.set_tooltip(&format!(
-                    "The usage endpoint allows about one request every two minutes. Backing off {}.",
-                    duration::go_string(duration::round_to_second(wait))
-                ));
+                tray::batch(|| {
+                    m.last_check.set_title(&format!(
+                        "Rate limited; retrying {}",
+                        retry_at.format("%H:%M:%S")
+                    ));
+                    m.last_check.set_tooltip(&format!(
+                        "The usage endpoint allows about one request every two minutes. Backing off {}.",
+                        duration::go_string(duration::round_to_second(wait))
+                    ));
+                });
                 return;
             }
             Err(usage::Error::TokenExpired) => {
                 // Keep the last known numbers. Only flag that the token needs a refresh.
-                tray::set_title("⚠");
-                m.session.set_title("⚠ OAuth token expired");
-                m.weekly.set_title("Run a Claude Code command to refresh");
-                m.session_reset.hide();
-                m.weekly_reset.hide();
-                tray::set_tooltip("Claude usage — token expired; refresh via Claude Code");
-                m.last_check.set_title(&format!("Token expired {stamp}"));
-                m.last_check.set_tooltip("");
-                self.next_usage = Some(now + CONFIG.usage_interval);
+                self.token_expired = true;
+                tray::batch(|| {
+                    tray::set_title("⚠");
+                    m.session.set_title("⚠ OAuth token expired");
+                    m.weekly.set_title("Run a Claude Code command to refresh");
+                    m.session_reset.hide();
+                    m.weekly_reset.hide();
+                    tray::set_tooltip("Claude usage — token expired; refresh via Claude Code");
+                    m.last_check.set_title(&format!("Token expired {stamp}"));
+                    m.last_check.set_tooltip("");
+                });
+                self.next_usage = Some(started + CONFIG.usage_interval);
                 return;
             }
             Err(err) => {
                 // Say what went wrong: a bare "failed" looks the same as the
                 // rate limiting above, which made this hard to diagnose.
-                tray::set_tooltip("Claude usage — update failed");
-                m.last_check.set_title(&format!(
-                    "Last check failed {stamp} — {}",
-                    truncate(&reason(&err.to_string()), 48)
-                ));
-                m.last_check.set_tooltip(&err.to_string());
-                self.next_usage = Some(now + CONFIG.usage_interval);
+                tray::batch(|| {
+                    tray::set_tooltip("Claude usage — update failed");
+                    m.last_check.set_title(&format!(
+                        "Last check failed {stamp} — {}",
+                        truncate(&reason(&err.to_string()), 48)
+                    ));
+                    m.last_check.set_tooltip(&err.to_string());
+                });
+                self.next_usage = Some(started + CONFIG.usage_interval);
                 return;
             }
             Ok(u) => u,
         };
 
+        self.token_expired = false;
         self.usage_backoff = Duration::ZERO;
-        self.next_usage = Some(now + CONFIG.usage_interval);
+        self.next_usage = Some(started + CONFIG.usage_interval);
+        self.last_usage = Some(u);
 
-        update_ui(&u);
+        tray::batch(|| {
+            update_ui(&u);
+            m.last_check.set_title(&format!("Last checked {stamp}"));
+            m.last_check.set_tooltip("");
+        });
         self.notify_thresholds(&u);
-        m.last_check.set_title(&format!("Last checked {stamp}"));
-        m.last_check.set_tooltip("");
     }
 
     /// Doubles the wait each time the endpoint refuses, from one usage interval
@@ -514,11 +633,11 @@ impl Poller {
         self.first_run_done = true;
     }
 
-    /// Polls status.claude.com and refreshes the dot and the incident rows. A
+    /// Refreshes the dot and the incident rows from a status poll result. A
     /// failed poll keeps what was last known: a flaky network must not silently
     /// claim that everything is fine.
-    fn check_status(&mut self, deadline: Instant) {
-        let s = match status::fetch(&CONFIG.status_url, deadline) {
+    fn apply_status(&mut self, result: Result<status::Summary, String>) {
+        let s = match result {
             Ok(s) => s,
             Err(_) => {
                 if !self.have_status {
@@ -529,8 +648,6 @@ impl Poller {
         };
         self.have_status = true;
         update_status_ui(&s);
-        // Outside update_status_ui on purpose: that holds INCIDENT_URLS, and this
-        // send can block, which would stall the click handlers that need it.
         self.report_status_to_icon(&s);
     }
 
@@ -595,70 +712,77 @@ fn humanize_reset(t: DateTime<Utc>, now: DateTime<Utc>) -> String {
 
 fn update_status_ui(s: &status::Summary) {
     let m = menu();
-    let mut urls = INCIDENT_URLS.lock().unwrap();
-    for u in urls.iter_mut() {
-        u.clear();
-    }
-
-    if s.all_operational() {
-        m.status.set_title("✓  All services operational");
-        m.status
-            .set_tooltip("status.claude.com reports all services operational");
-        for mi in &m.status_items {
-            mi.hide();
+    {
+        let mut urls = INCIDENT_URLS.lock().unwrap();
+        for (i, u) in urls.iter_mut().enumerate() {
+            match s.incidents.get(i) {
+                Some(inc) if !s.all_operational() => u.clone_from(&inc.url),
+                _ => u.clear(),
+            }
         }
-        m.affected.hide();
-        return;
     }
 
-    let desc = if s.description.is_empty() {
-        format!("{} service disruption", status::human(&s.indicator))
-    } else {
-        s.description.clone()
-    };
-    m.status.set_title(&format!("●  {desc}"));
-    m.status
-        .set_tooltip("status.claude.com — click to open the status page");
+    tray::batch(|| {
+        if s.all_operational() {
+            m.status.set_title("✓  All services operational");
+            m.status
+                .set_tooltip("status.claude.com reports all services operational");
+            for mi in &m.status_items {
+                mi.hide();
+            }
+            m.affected.hide();
+            return;
+        }
 
-    if s.incidents.len() > MAX_STATUS_ITEMS {
-        m.status.set_title(&format!(
-            "●  {desc}  (showing {MAX_STATUS_ITEMS} of {})",
-            s.incidents.len()
-        ));
-    }
-
-    for (i, mi) in m.status_items.iter().enumerate() {
-        let Some(inc) = s.incidents.get(i) else {
-            mi.hide();
-            continue;
-        };
-        let label = if inc.status.is_empty() {
-            inc.name.clone()
+        let desc = if s.description.is_empty() {
+            format!("{} service disruption", status::human(&s.indicator))
         } else {
-            format!("{} — {}", status::human(&inc.status), inc.name)
+            s.description.clone()
         };
-        mi.set_title(&format!("    {}", truncate(&label, STATUS_ROW_MAX_LEN)));
-        mi.set_tooltip(&incident_tooltip(inc));
-        urls[i] = inc.url.clone();
-        mi.show();
-    }
+        let headline = if s.incidents.len() > MAX_STATUS_ITEMS {
+            format!(
+                "●  {desc}  (showing {MAX_STATUS_ITEMS} of {})",
+                s.incidents.len()
+            )
+        } else {
+            format!("●  {desc}")
+        };
+        m.status.set_title(&headline);
+        m.status
+            .set_tooltip("status.claude.com — click to open the status page");
 
-    if s.affected.is_empty() {
-        m.affected.hide();
-        return;
-    }
-    let list = s
-        .affected
-        .iter()
-        .map(|c| format!("{} ({})", c.name, status::human(&c.status)))
-        .collect::<Vec<_>>()
-        .join(", ");
-    m.affected.set_title(&format!(
-        "    Affected: {}",
-        truncate(&list, STATUS_ROW_MAX_LEN)
-    ));
-    m.affected.set_tooltip(&format!("Affected: {list}"));
-    m.affected.show();
+        for (i, mi) in m.status_items.iter().enumerate() {
+            let Some(inc) = s.incidents.get(i) else {
+                mi.hide();
+                continue;
+            };
+            let label = if inc.status.is_empty() {
+                inc.name.clone()
+            } else {
+                format!("{} — {}", status::human(&inc.status), inc.name)
+            };
+            mi.set_title(&format!("    {}", truncate(&label, STATUS_ROW_MAX_LEN)));
+            mi.set_tooltip(&incident_tooltip(inc));
+            mi.show();
+        }
+
+        if s.affected.is_empty() {
+            m.affected.hide();
+            return;
+        }
+        let list = s
+            .affected
+            .iter()
+            .map(|c| format!("{} ({})", c.name, status::human(&c.status)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        m.affected.set_title(&format!(
+            "    Affected: {}",
+            truncate(&list, STATUS_ROW_MAX_LEN)
+        ));
+        m.affected.set_tooltip(&format!("Affected: {list}"));
+        m.affected.show();
+    });
 }
 
 fn incident_tooltip(inc: &status::Incident) -> String {
@@ -719,31 +843,43 @@ fn icon_loop() {
         }
     };
 
-    let ticker = tick(BLINK_INTERVAL);
     loop {
-        select! {
-            recv(ICON_UPDATES.1) -> u => {
-                let Ok(u) = u else { return };
-                if !u.ongoing {
-                    if st != IconState::Ok {
+        if st == IconState::Alert {
+            let blink = after(BLINK_INTERVAL);
+            select! {
+                recv(ICON_UPDATES.1) -> u => {
+                    let Ok(u) = u else { return };
+                    if !u.ongoing {
                         apply(&mut st, &mut red, IconState::Ok);
+                    } else if u.is_new {
+                        apply(&mut st, &mut red, IconState::Alert);
                     }
-                } else if u.is_new || st == IconState::Ok {
-                    // A new incident starts the blink again, even if an earlier
-                    // one has already been acknowledged.
-                    apply(&mut st, &mut red, IconState::Alert);
                 }
-            }
-            recv(ICON_ACK.1) -> _ => {
-                if st == IconState::Alert {
+                recv(ICON_ACK.1) -> _ => {
                     apply(&mut st, &mut red, IconState::Ack);
                 }
-            }
-            recv(ticker) -> _ => {
-                if st == IconState::Alert {
+                recv(blink) -> _ => {
                     let on = !red;
                     set_red(&mut red, on);
                 }
+            }
+        } else {
+            // No outage blinking: block without any timer so idle wakeups stay
+            // at zero while services are operational or already acknowledged.
+            select! {
+                recv(ICON_UPDATES.1) -> u => {
+                    let Ok(u) = u else { return };
+                    if !u.ongoing {
+                        if st != IconState::Ok {
+                            apply(&mut st, &mut red, IconState::Ok);
+                        }
+                    } else if u.is_new || st == IconState::Ok {
+                        // A new incident starts the blink again, even if an earlier
+                        // one has already been acknowledged.
+                        apply(&mut st, &mut red, IconState::Alert);
+                    }
+                }
+                recv(ICON_ACK.1) -> _ => {}
             }
         }
     }
@@ -751,13 +887,20 @@ fn icon_loop() {
 
 /// Cuts `s` to `n` characters, with "…" as the last one when it is cut.
 fn truncate(s: &str, n: usize) -> String {
-    if s.chars().count() <= n {
-        return s.to_string();
-    }
-    if n < 1 {
+    if n == 0 {
         return String::new();
     }
-    s.chars().take(n - 1).chain(std::iter::once('…')).collect()
+    let mut indices = s.char_indices();
+    let Some((cut, _)) = indices.nth(n - 1) else {
+        return s.to_string();
+    };
+    if indices.next().is_none() {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(cut + '…'.len_utf8());
+    out.push_str(&s[..cut]);
+    out.push('…');
+    out
 }
 
 fn incident_url(i: usize) -> String {
@@ -915,6 +1058,29 @@ mod tests {
             p.back_off_usage(Duration::ZERO);
         }
         assert_eq!(p.back_off_usage(Duration::ZERO), MAX_USAGE_BACKOFF);
+    }
+
+    #[test]
+    fn cadence_is_due_tolerates_jitter_but_respects_backoff() {
+        let base = Instant::now();
+        let next = Some(base + Duration::from_secs(120));
+        assert!(is_due(None, base, Duration::ZERO));
+        assert!(!is_due(next, base + Duration::from_secs(60), TICK_SLACK));
+        assert!(is_due(
+            next,
+            base + Duration::from_millis(119_500),
+            TICK_SLACK
+        ));
+        assert!(!is_due(
+            next,
+            base + Duration::from_millis(119_500),
+            Duration::ZERO
+        ));
+        assert!(is_due(
+            next,
+            base + Duration::from_secs(120),
+            Duration::ZERO
+        ));
     }
 
     #[test]
